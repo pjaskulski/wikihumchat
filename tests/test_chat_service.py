@@ -645,7 +645,8 @@ def test_result_size_limit_is_measured_in_utf8_bytes():
 
 
 def test_large_tool_results_are_archived_before_exceeding_context():
-    settings = replace(Settings(model_api_key="secret"), chat_max_context_chars=18000)
+    # Budżet obejmuje instrukcje i definicje narzędzi, w tym odczyt tabel.
+    settings = replace(Settings(model_api_key="secret"), chat_max_context_chars=22000)
     service, model, _ = build_service([assistant(calls=[call()]), assistant("Potwierdzono Q158342")], settings=settings,
                                     result={"content": "Q158342 " + "x" * 30000, "isError": False})
     result = asyncio.run(service.reply({"message": "Pytanie"}))
@@ -990,3 +991,94 @@ def test_prepared_table_in_english_keeps_source_names_and_data():
     assert "| Łukasz Żak | [Q1]" in result["answer"]
     assert "malarz" in result["answer"]
     assert "Response language selected in the application: English (en)" in model.complete.await_args.args[0][0]["content"]
+
+
+@pytest.mark.parametrize("recovery", [None, "empty", "timeout"])
+def test_unselected_printer_does_not_reenter_final_summary_including_recovery(recovery):
+    responses = [
+        assistant(calls=[call("discovery", arguments='{"query":"drukarz"}')]),
+        assistant(calls=[
+            call("selected", name="get_statements", arguments='{"entity_id":"Q148635"}'),
+            call("candidate", name="get_statements", arguments='{"entity_id":"Q149070"}'),
+        ]),
+        assistant(calls=[call("list", name="execute_sparql", arguments='{"sparql":"SELECT ?item ?itemLabel WHERE {}"}')]),
+        assistant(calls=[call("prepare", name="prepare_record_list", arguments=json.dumps({"sources": [{
+            "call_id": "list", "item_column": "item", "label_column": "itemLabel",
+        }]}))]),
+    ]
+    if recovery:
+        responses.append(ChatError("model_empty_response" if recovery == "empty" else "model_timeout", "Error"))
+    responses.append(assistant("[[WIKIHUM_RECORD_LIST]]"))
+    service, model, mcp = build_service(responses)
+    mcp.list_tools.return_value.extend([
+        SimpleNamespace(name="get_statements", description="Record", inputSchema={
+            "type": "object", "properties": {"entity_id": {"type": "string"}}, "required": ["entity_id"],
+        }),
+        SimpleNamespace(name="execute_sparql", description="Query", inputSchema={
+            "type": "object", "properties": {"sparql": {"type": "string"}}, "required": ["sparql"],
+        }),
+    ])
+    mcp.call_tool.side_effect = [
+        {"content": [{"type": "text", "text": "Q148635: Jan Bajer — drukarz w Krakowie\nQ149070: Maciej Bernat — drukarz"}]},
+        {"content": [{"type": "text", "text": "Jan Bajer — księgarz i drukarz w Krakowie"}]},
+        {"content": [{"type": "text", "text": "Maciej Bernat — drukarz"}]},
+        {"content": [{"type": "text", "text": "item;itemLabel\nQ148635;Jan Bajer\nQ154635;Jan Haller\n"}]},
+    ]
+    result = asyncio.run(service.reply({"message": "Jakich drukarzy związanych z Krakowem odnotowano?"}))
+    assert "Jan Bajer" in result["answer"]
+    for invocation in model.complete.await_args_list[4:]:
+        payload = json.loads(invocation.args[0][1]["content"])
+        assert "Maciej Bernat" not in json.dumps(payload["tool_results"])
+        assert any(item["tool"] == "get_statements" and item["arguments"]["entity_id"] == "Q148635"
+                   for item in payload["tool_results"])
+    assert mcp.call_tool.await_count == 4
+
+
+def test_repeated_reads_stop_after_configured_rounds_without_progress():
+    settings = Settings(model_api_key='secret', tool_max_stalled_rounds=2)
+    service, model, mcp = build_service([
+        assistant(calls=[call('source')]),
+        *[assistant(calls=[call(f'read{i}', name='read_tool_result', arguments='{"call_id":"source"}')])
+          for i in range(3)],
+    ], settings=settings)
+    with pytest.raises(ChatError) as caught:
+        asyncio.run(service.reply({'message': 'Pytanie'}))
+    assert caught.value.code == 'query_stalled'
+    assert model.complete.await_count == 4
+    assert mcp.call_tool.await_count == 1
+    last = model.complete.await_args.args[0][0]['content']
+    assert 'Ostatnia runda nie dostarczyła nowych danych' in last
+
+
+def test_reading_new_chunks_is_progress_and_does_not_trigger_stall_guard():
+    settings = Settings(model_api_key='secret', tool_max_stalled_rounds=1)
+    service, _, mcp = build_service([
+        assistant(calls=[call('source')]),
+        *[assistant(calls=[call(f'read{i}', name='read_tool_result', arguments=json.dumps({
+            'call_id': 'source', 'offset': i * 100, 'limit': 100,
+        }))]) for i in range(3)],
+        assistant('Potwierdzono Q158342'),
+    ], settings=settings, result={'isError': False, 'content': [{'type': 'text', 'text': 'Q158342 ' + 'x' * 500}]})
+    answer = asyncio.run(service.reply({'message': 'Pytanie'}))
+    assert 'Q158342' in answer['answer']
+    assert mcp.call_tool.await_count == 1
+
+
+def test_list_request_cannot_end_with_sparql_instead_of_selected_records():
+    service, model, mcp = build_service([
+        assistant(calls=[call('discover')]),
+        assistant(calls=[call('list', name='execute_sparql', arguments='{"sparql":"SELECT ?item ?itemLabel WHERE {}"}')]),
+        assistant('{{SPARQL_START}}SELECT ?item WHERE {}{{SPARQL_END}}'),
+        assistant('Znaleziono dwie osoby.'),
+    ])
+    mcp.list_tools.return_value += [SimpleNamespace(name='execute_sparql', description='Query', inputSchema={
+        'type': 'object', 'properties': {'sparql': {'type': 'string'}}, 'required': ['sparql'],
+    })]
+    mcp.call_tool.side_effect = [
+        {'isError': False, 'content': [{'type': 'text', 'text': 'Q1 i Q2'}]},
+        {'isError': False, 'content': [{'type': 'text', 'text': 'item;itemLabel\nQ1;Pierwszy\nQ2;Drugi\n'}]},
+    ]
+    with pytest.raises(ChatError) as caught:
+        asyncio.run(service.reply({'message': 'Wymień powstańców listopadowych'}))
+    assert caught.value.code == 'ungrounded_listing'
+    assert 'prepare_record_list' in model.complete.await_args.args[0][0]['content']

@@ -1,5 +1,15 @@
 // Tłumaczymy wyłącznie tekst interfejsu, nigdy treści pytań ani odpowiedzi.
 const english = {
+  "Wyszukiwanie zatrzymało się na powtarzanych operacjach. Spróbuj ponownie lub doprecyzuj pytanie.": "The search stalled on repeated operations. Try again or clarify your question.",
+  "Wyszukiwanie osób po imieniu i nazwisku": "Searching people by first and last name",
+  "Sprawdzanie potwierdzeń z opisów osób": "Checking evidence in person descriptions",
+  "Rozpoznawanie kryteriów wykazu osób": "Identifying criteria for the list of people",
+  "Sprawdzanie profilu danych o osobach": "Checking the profile of person data",
+  "Wyszukiwanie osób według opisów": "Searching people by their descriptions",
+  "Sprawdzanie dat i łączenie rekordów": "Checking dates and merging records",
+  "Ocena zgodności osób z pytaniem": "Checking people against the question",
+  "Przygotowywanie tabeli osób": "Preparing the table of people",
+
   "Przejdź do pytania": "Skip to question",
   "WikiHum Chat — strona główna": "WikiHum Chat — home",
   "Baza WikiHum i ustawienia wyglądu": "WikiHum database and interface settings",

@@ -96,3 +96,28 @@ def test_parallel_file_records_remain_separate_json_lines(tmp_path):
                                                     str(path)), range(20)))
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert sorted(item["call_index"] for item in records) == list(range(20))
+
+
+def test_omitted_template_settings_are_not_reported_as_effective_reasoning(tmp_path):
+    path = tmp_path / "model.jsonl"
+
+    async def run():
+        settings = Settings(model_api_key="private-key", model_send_chat_template_kwargs=False,
+                            model_enable_thinking=True, model_reasoning_effort="low",
+                            model_diagnostics_file=str(path))
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "private-answer",
+            }}],
+        }))
+        async with ModelClient(settings, transport=transport) as client:
+            await client.complete([{"role": "user", "content": "private-question"}], [], allow_tools=False)
+
+    asyncio.run(run())
+    raw = path.read_text()
+    record = json.loads(raw)
+    assert record["request"]["chat_template_kwargs_sent"] is False
+    assert record["request"]["thinking_enabled"] is None
+    assert record["request"]["reasoning_effort"] is None
+    assert record["outcome"] == "ok"
+    assert "private" not in raw

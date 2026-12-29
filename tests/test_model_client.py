@@ -102,3 +102,23 @@ def test_large_model_response_is_rejected_before_parsing():
     with pytest.raises(ChatError) as captured:
         run_completion(lambda _: httpx.Response(200, content=b"x" * 240_001))
     assert captured.value.code == "model_response_too_large"
+
+
+def test_main_tool_calls_keep_protocol_when_template_extension_is_disabled():
+    def handler(request):
+        payload = json.loads(request.content)
+        assert "chat_template_kwargs" not in payload
+        assert payload["tool_choice"] == "required"
+        assert payload["tools"][0]["function"]["name"] == "search_items"
+        return httpx.Response(200, json={"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{"id": "call_1"}],
+        }}]})
+
+    async def run():
+        settings = Settings(model_api_key="test", model_send_chat_template_kwargs=False,
+                            model_diagnostics_file="")
+        async with ModelClient(settings, transport=httpx.MockTransport(handler)) as client:
+            return await client.complete([{"role": "user", "content": "Pytanie"}], [{
+                "type": "function", "function": {"name": "search_items", "parameters": {}},
+            }], require_tools=True)
+    assert asyncio.run(run())["tool_calls"] == [{"id": "call_1"}]

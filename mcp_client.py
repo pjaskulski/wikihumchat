@@ -13,6 +13,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from errors import ChatError, upstream_error
+from sparql_limits import with_sparql_limit
 
 
 # SDK może dołączać surowe odpowiedzi i wyjątki do logów transportu.
@@ -25,6 +26,7 @@ class MCPClient:
         self.session = session
         self.settings = settings
         self.instructions = instructions or ""
+        self.tool_schemas = {}
 
     async def list_tools(self):
         try:
@@ -49,6 +51,7 @@ class MCPClient:
                     if not cursor:
                         if not tools:
                             raise ValueError
+                        self.tool_schemas = {name: tool.inputSchema for name, tool in tools.items()}
                         return list(tools.values())
                     if cursor in seen_cursors:
                         raise ValueError
@@ -71,6 +74,8 @@ class MCPClient:
 
     async def call_tool(self, name, arguments):
         try:
+            if name == "execute_sparql":
+                arguments = with_sparql_limit(arguments, self.tool_schemas.get(name))
             async with asyncio.timeout(self.settings.mcp_timeout_seconds):
                 result = await self.session.call_tool(name, arguments=arguments)
             # Nie przesyłaj dalej binarnych zasobów ani metadanych transportu.

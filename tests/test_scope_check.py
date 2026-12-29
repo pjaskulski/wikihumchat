@@ -72,3 +72,42 @@ def test_scope_context_is_bounded_and_keeps_followup_and_recent_history():
     assert all(len(item["content"]) == 1000 for item in result["history"])
     assert result["history"][0]["content"].startswith("4")
     assert len(history[0]["content"]) == 5001
+
+
+@pytest.mark.parametrize("decision", [False, True])
+def test_scope_and_main_query_omit_unsupported_template_extension(decision):
+    payloads = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        # Odtwarzamy endpoint, który odrzuca samo pole, niezależnie od wartości.
+        if "chat_template_kwargs" in payload:
+            return httpx.Response(500, text="private-backend-error")
+        if len(payloads) == 1:
+            return httpx.Response(200, json=document({"in_scope": decision}))
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": "Odpowiedź",
+        }}]})
+
+    async def run():
+        settings = Settings(model_api_key="test", model_send_chat_template_kwargs=False,
+                            model_enable_thinking=True, model_reasoning_effort="low",
+                            model_max_output_tokens=15000, model_temperature=1,
+                            model_diagnostics_file="")
+        async with ModelClient(settings, transport=httpx.MockTransport(handler)) as client:
+            assert await client.check_scope("Kim był Stanisław Bodniak?", []) is decision
+            await client.complete([{"role": "user", "content": "Pytanie"}], [], allow_tools=False)
+        assert settings.model_enable_thinking is True
+        assert settings.model_reasoning_effort == "low"
+
+    asyncio.run(run())
+    assert len(payloads) == 2  # Bez prób ponowienia i bez wyłączania klasyfikacji.
+    assert "chat_template_kwargs" not in payloads[0]
+    assert payloads[0]["tools"][0]["function"]["name"] == "classify_wikihum_scope"
+    assert payloads[0]["tool_choice"] == "required"
+    assert payloads[0]["max_tokens"] == 256
+    assert payloads[0]["temperature"] == 0
+    assert "tools" not in payloads[1] and "tool_choice" not in payloads[1]
+    assert payloads[1]["max_tokens"] == 15000
+    assert payloads[1]["temperature"] == 1

@@ -46,6 +46,7 @@ def test_missing_key_prevents_startup(tmp_path):
     ("REQUEST_MAX_BYTES", ""),
     ("MODEL_TEMPERATURE", "2.1"),
     ("MODEL_ENABLE_THINKING", "perhaps"),
+    ("MODEL_SEND_CHAT_TEMPLATE_KWARGS", "perhaps"),
     ("MODEL_REASONING_EFFORT", "private-secret"),
     ("MODEL_NAME", " "),
     ("MODEL_BASE_URL", "https://user:private-secret@example.org/v1"),
@@ -79,3 +80,80 @@ def test_reasoning_effort_from_env_with_process_precedence(tmp_path, effort):
     path.write_text('MODEL_API_KEY=test-key\nMODEL_REASONING_EFFORT=low\n')
     assert Settings.from_env(path, environ={}).model_reasoning_effort == "low"
     assert Settings.from_env(path, environ={"MODEL_REASONING_EFFORT": effort}).model_reasoning_effort == effort
+
+
+def test_template_extension_compatibility_setting_uses_process_precedence(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("MODEL_API_KEY=test-key\nMODEL_SEND_CHAT_TEMPLATE_KWARGS=false\n")
+    assert Settings.from_env(path, environ={}).model_send_chat_template_kwargs is False
+    assert Settings.from_env(path, environ={
+        "MODEL_SEND_CHAT_TEMPLATE_KWARGS": "true",
+    }).model_send_chat_template_kwargs is True
+
+
+def test_ollama_credentials_select_cloud_without_institutional_key(tmp_path):
+    config = Settings.from_env(tmp_path / "absent", environ={
+        "OLLAMA_API_KEY": "private-cloud-key", "OLLAMA_MODEL": "cloud-model",
+    })
+    assert config.provider == "ollama"
+    assert config.active_model == "cloud-model"
+    assert not config.model_api_key
+    assert "private-cloud-key" not in repr(config)
+
+
+@pytest.mark.parametrize("extra,field", [
+    ({"OLLAMA_API_KEY": "private-cloud-key"}, "OLLAMA_MODEL"),
+    ({"OLLAMA_MODEL": "cloud-model"}, "OLLAMA_API_KEY"),
+    ({"MODEL_PROVIDER": "ollama"}, "OLLAMA_API_KEY"),
+    ({"MODEL_PROVIDER": "unknown-provider"}, "MODEL_PROVIDER"),
+])
+def test_incomplete_cloud_config_does_not_silently_switch_to_old_server(tmp_path, extra, field):
+    with pytest.raises(ConfigurationError) as error:
+        Settings.from_env(tmp_path / "absent", environ={"AI_TEST_KEY": "private-old-key", **extra})
+    assert field in str(error.value)
+    assert "private" not in str(error.value)
+
+
+def test_cloud_file_settings_and_explicit_provider_override(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("OLLAMA_API_KEY=file-key\nOLLAMA_MODEL=file-model\nAI_TEST_KEY=old-key\n")
+    cloud = Settings.from_env(path, environ={"OLLAMA_API_KEY": "process-key", "OLLAMA_MODEL": "process-model"})
+    assert cloud.provider == "ollama" and cloud.active_model == "process-model"
+    assert cloud.ollama_api_key == "process-key"
+    old = Settings.from_env(path, environ={"MODEL_PROVIDER": "chat_completions"})
+    assert old.provider == "chat_completions" and old.model_api_key == "old-key"
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("true", True), ("false", False), ("minimal", "minimal"), ("low", "low"),
+    ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh"),
+])
+def test_ollama_think_env_preserves_native_types_and_process_precedence(tmp_path, value, expected):
+    path = tmp_path / ".env"
+    path.write_text("OLLAMA_API_KEY=test-key\nOLLAMA_MODEL=test-model\nOLLAMA_THINK=medium\n")
+    config = Settings.from_env(path, environ={"OLLAMA_THINK": value})
+    assert config.ollama_think_value == expected
+    assert type(config.ollama_think_value) is type(expected)
+    assert Settings.from_env(path, environ={}).ollama_think_value == "medium"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_empty_ollama_think_preserves_legacy_boolean_setting(enabled):
+    config = Settings(ollama_api_key="test-key", ollama_model="test-model", model_enable_thinking=enabled)
+    assert config.ollama_think_value is enabled
+
+
+def test_explicit_ollama_level_takes_precedence_over_legacy_boolean():
+    config = Settings(ollama_api_key="test-key", ollama_model="test-model",
+                      model_enable_thinking=False, ollama_think="low")
+    assert config.ollama_think_value == "low"
+
+
+@pytest.mark.parametrize("invalid", ["private-value", "0", "1", "LOW", "null"])
+def test_unsupported_ollama_think_is_rejected_without_echoing_value(tmp_path, invalid):
+    with pytest.raises(ConfigurationError) as error:
+        Settings.from_env(tmp_path / "absent", environ={
+            "OLLAMA_API_KEY": "private-key", "OLLAMA_MODEL": "test-model", "OLLAMA_THINK": invalid,
+        })
+    assert "OLLAMA_THINK" in str(error.value)
+    assert "private" not in str(error.value)

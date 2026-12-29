@@ -19,12 +19,17 @@ class ConfigurationError(ValueError):
 
 @dataclass(frozen=True)
 class Settings:
+    model_provider: str = "auto"
+    ollama_api_key: str = field(default="", repr=False)
+    ollama_model: str = ""
+    ollama_think: str = ""
     model_api_key: str = field(default="", repr=False)
     model_base_url: str = "https://ai-test.ihpan.edu.pl/v1"
     model_name: str = "qwen3.8-flash-next-fp8"
     model_timeout_seconds: float = 90.0
     model_max_output_tokens: int = 1500
     model_temperature: float = 0.0
+    model_send_chat_template_kwargs: bool = True
     model_enable_thinking: bool = True
     model_reasoning_effort: str = ""
     model_diagnostics_file: str = "logs/model-diagnostics.jsonl"
@@ -35,7 +40,14 @@ class Settings:
     tool_max_rounds: int = 20
     tool_max_calls_per_round: int = 10
     tool_max_repair_attempts: int = 2
+    tool_max_stalled_rounds: int = 3
     tool_max_result_bytes: int = 100_000
+    people_search_enabled: bool = True
+    people_search_timeout_seconds: float = 75.0
+    people_model_timeout_seconds: float = 25.0
+    people_search_page_size: int = 250
+    people_search_max_pages: int = 8
+    people_search_max_candidates: int = 200
     chat_max_messages: int = 20
     chat_max_question_chars: int = 8000
     chat_max_context_chars: int = 60_000
@@ -47,13 +59,41 @@ class Settings:
     trusted_proxy_cidrs: str = ""
     app_public_url: str = ""
 
+    @property
+    def provider(self):
+        if self.model_provider == "auto":
+            return "ollama" if self.ollama_api_key.strip() or self.ollama_model.strip() else "chat_completions"
+        return self.model_provider
+
+    @property
+    def active_model(self):
+        return self.ollama_model if self.provider == "ollama" else self.model_name
+
+    @property
+    def ollama_think_value(self):
+        if self.ollama_think in {"true", "false"}:
+            return self.ollama_think == "true"
+        return self.ollama_think or self.model_enable_thinking
+
     def __post_init__(self):
-        if not self.model_api_key.strip():
-            raise ConfigurationError("Wymagany MODEL_API_KEY lub AI_TEST_KEY.")
-        if not self.model_name.strip():
-            raise ConfigurationError("MODEL_NAME nie może być pusty.")
+        if self.model_provider not in {"auto", "ollama", "chat_completions"}:
+            raise ConfigurationError("MODEL_PROVIDER: dozwolone auto, ollama lub chat_completions.")
+        if self.provider == "ollama":
+            if not self.ollama_api_key.strip():
+                raise ConfigurationError("Wymagany OLLAMA_API_KEY.")
+            if not self.ollama_model.strip():
+                raise ConfigurationError("Wymagany OLLAMA_MODEL.")
+        else:
+            if not self.model_api_key.strip():
+                raise ConfigurationError("Wymagany MODEL_API_KEY lub AI_TEST_KEY.")
+            if not self.model_name.strip():
+                raise ConfigurationError("MODEL_NAME nie może być pusty.")
         if self.model_reasoning_effort not in ("", "low", "medium", "xhigh"):
             raise ConfigurationError("MODEL_REASONING_EFFORT: dozwolone wartości: low, medium, xhigh lub pusta.")
+        if self.ollama_think not in ("", "true", "false", "minimal", "low", "medium", "high", "xhigh"):
+            raise ConfigurationError(
+                "OLLAMA_THINK: dozwolone true, false, minimal, low, medium, high, xhigh lub pusta."
+            )
         for name in ("model_base_url", "mcp_url", "wikihum_base_url", "app_public_url"):
             if name == "app_public_url" and not self.app_public_url:
                 continue

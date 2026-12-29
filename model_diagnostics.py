@@ -22,6 +22,9 @@ class DiagnosticFileHandler(RotatingFileHandler):
 
 
 def request_metadata(messages, tools, settings, allow_tools, require_tools):
+    native_ollama = settings.provider == "ollama"
+    template_sent = not native_ollama and settings.model_send_chat_template_kwargs
+    ollama_think = settings.ollama_think_value if native_ollama else None
     roles = Counter(item.get("role") for item in messages)
     archived_count = 0
     for item in messages:
@@ -41,9 +44,15 @@ def request_metadata(messages, tools, settings, allow_tools, require_tools):
         "tools_allowed": allow_tools,
         "tools_required": allow_tools and require_tools,
         "max_output_tokens": settings.model_max_output_tokens,
-        "model": settings.model_name,
-        "thinking_enabled": settings.model_enable_thinking,
-        "reasoning_effort": (settings.model_reasoning_effort or None) if settings.model_enable_thinking else None,
+        "provider": settings.provider,
+        "model": settings.active_model,
+        "chat_template_kwargs_sent": template_sent,
+        "ollama_think": ollama_think,
+        "thinking_enabled": (ollama_think is not False if native_ollama else
+                             settings.model_enable_thinking if template_sent else None),
+        "reasoning_effort": (ollama_think if isinstance(ollama_think, str) else
+                             (settings.model_reasoning_effort or None)
+                             if template_sent and settings.model_enable_thinking else None),
         "temperature": settings.model_temperature,
     }
 
@@ -80,6 +89,33 @@ def response_metadata(document):
             value = details.get(field) if isinstance(details, dict) else None
             if type(value) is int and value >= 0:
                 result["usage"][section] = {field: value}
+    return result
+
+
+def ollama_response_metadata(document):
+    """Wyłącznie typy, długości i liczniki; bez tekstu ani myślenia modelu."""
+    result = {"json_type": type(document).__name__}
+    if not isinstance(document, dict):
+        return result
+    result["done"] = document.get("done") is True
+    reason = document.get("done_reason")
+    result["finish_reason"] = reason if reason in ("stop", "tool_calls", "length", None) else "other"
+    message = document.get("message")
+    result["message_type"] = type(message).__name__
+    if isinstance(message, dict):
+        for field in ("content", "thinking", "tool_calls"):
+            value = message.get(field)
+            result[field + "_type"] = type(value).__name__
+            result[field + "_length"] = len(value) if isinstance(value, (str, list, dict)) else None
+    usage = {}
+    for source, target in (("prompt_eval_count", "prompt_tokens"), ("eval_count", "completion_tokens")):
+        value = document.get(source)
+        if type(value) is int and value >= 0:
+            usage[target] = value
+    if len(usage) == 2:
+        usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    if usage:
+        result["usage"] = usage
     return result
 
 

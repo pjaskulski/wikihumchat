@@ -72,3 +72,15 @@ def test_chat_page_loads_local_assets_and_only_public_limits():
         for url in parser.urls:
             assert url.startswith("/static/")
             assert client.get(url).status_code == 200
+
+
+def test_cloud_credentials_and_configuration_are_not_sent_to_browser():
+    application = create_app(Settings(ollama_api_key="private-cloud-key", ollama_model="private-cloud-model"))
+    with application.test_client() as client:
+        for path in ("/", "/healthz"):
+            reply = client.get(path)
+            assert reply.status_code == 200
+            body = reply.get_data(as_text=True)
+            assert "private-cloud-key" not in body
+            assert "private-cloud-model" not in body
+            assert "OLLAMA_API_KEY" not in body

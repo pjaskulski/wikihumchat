@@ -18,6 +18,9 @@ from scope_policy import SCOPE_TOOL, scope_refusal
 from tool_calls import ToolCallProblem, prepare_tool_calls
 from result_sets import VERIFY_TOOL, result_statistics, verify_result_set
 from query_memory import QueryMemory, READ_TOOL
+from people_search import try_people_search
+from person_name_search import try_person_name_search
+from sparql_limits import with_sparql_limit
 from listing_control import (
     PREPARE_TOOL, TABLE_MARKER, insert_record_table, listing_problem,
     prepare_record_list, render_record_table,
@@ -254,6 +257,16 @@ class ChatService:
             tools = await mcp.list_tools()
         if any(tool.name in {VERIFY_TOOL.name, READ_TOOL.name, PREPARE_TOOL.name, SCOPE_TOOL.name} for tool in tools):
             raise ChatError("tool_name_conflict", "Konflikt nazw narzędzi serwera MCP.")
+        fast_answer = await try_person_name_search(
+            mcp, tools, question, history, progress, self.settings, language,
+        )
+        if fast_answer is not None:
+            return fast_answer
+        fast_answer = await try_people_search(
+            model, mcp, tools, question, history, progress, self.settings, language,
+        )
+        if fast_answer is not None:
+            return fast_answer
         tools = [*tools, VERIFY_TOOL, READ_TOOL, PREPARE_TOOL, SCOPE_TOOL]
         definitions = [{"type": "function", "function": {
             "name": tool.name, "description": tool.description or "",
@@ -301,6 +314,7 @@ class ChatService:
         record_repair_attempted = False
         rendered_table = None
         memory = QueryMemory()
+        stalled_rounds = 0
         for round_number in range(self.settings.tool_max_rounds + 1):
             final_round = round_number == self.settings.tool_max_rounds
             table_ready = rendered_table is not None and (not complete_listing or verified_ids is not None)
@@ -419,9 +433,15 @@ class ChatService:
                     if inserted is not None:
                         answer = inserted
                 else:
-                    problem = ("missing_selection" if TABLE_MARKER in answer else
-                               listing_problem(answer, record_selection)
-                               if sparql_results or record_selection is not None else None)
+                    listing_requested = bool(re.match(r"\s*(?:wymień|wymien|list|enumerate)\b", question, re.I))
+                    missing_selection = (TABLE_MARKER in answer or
+                                         has_listing and listing_requested and record_selection is None)
+                    if missing_selection:
+                        problem = "missing_selection"
+                    elif sparql_results or record_selection is not None:
+                        problem = listing_problem(answer, record_selection)
+                    else:
+                        problem = None
                 if problem:
                     logging.getLogger(__name__).warning(
                         "chat_listing_rejected reason=%s diagnostic_id=%s",
@@ -538,9 +558,11 @@ class ChatService:
                     pass
             seen_call_ids.update(identifier for _, identifier, _ in parsed)
             messages.append(message)
+            progress_before = memory.progress_version
             for name, identifier, arguments in parsed:
                 unknown = set()
                 if name == "execute_sparql":
+                    arguments = with_sparql_limit(arguments, validators[name].schema)
                     unknown = item_ids(arguments.get("sparql", ""), ENTITY_ID) - confirmed_ids
                 cached = memory.cached(name, arguments) if name not in {
                     VERIFY_TOOL.name, READ_TOOL.name, PREPARE_TOOL.name,
@@ -565,9 +587,18 @@ class ChatService:
                         if result.get("isError"):
                             stage.state = "error"
                     elif name == READ_TOOL.name:
+                        read_version = memory.progress_version
                         result = memory.read(arguments)
                         if result.get("isError"):
                             stage.state = "error"
+                        else:
+                            receipt = json.loads(result["content"][0]["text"])
+                            logging.getLogger(__name__).info(
+                                "chat_memory_read round=%d format=%s offset=%d next_offset=%s new_data=%s diagnostic_id=%s",
+                                round_number + 1, receipt["format"], receipt["offset"],
+                                receipt["next_offset"], memory.progress_version != read_version,
+                                getattr(model, "diagnostic_id", "unavailable"),
+                            )
                     elif name == PREPARE_TOOL.name:
                         result, record_selection = prepare_record_list(arguments, sparql_results)
                         rendered_table = None
@@ -610,4 +641,26 @@ class ChatService:
                         has_data = True
                 memory.remember(identifier, name, arguments, result)
                 messages.append({"role": "tool", "tool_call_id": identifier, "content": content})
+            if has_data and memory.progress_version == progress_before:
+                stalled_rounds += 1
+                logging.getLogger(__name__).warning(
+                    "chat_no_progress rounds=%d diagnostic_id=%s", stalled_rounds,
+                    getattr(model, "diagnostic_id", "unavailable"),
+                )
+                if stalled_rounds >= self.settings.tool_max_stalled_rounds:
+                    raise ChatError(
+                        "query_stalled", "Wyszukiwanie zatrzymało się na powtarzanych operacjach. "
+                        "Spróbuj ponownie lub doprecyzuj pytanie.",
+                    )
+                messages[0]["content"] += (
+                    "\n\nOstatnia runda nie dostarczyła nowych danych: powtórzono odczyty, "
+                    "wywołania z pamięci albo nieudane operacje. Nie czytaj ponownie tych "
+                    "samych fragmentów. Jeśli końcowa kwerenda odpowiada warunkom pytania, "
+                    "wywołaj prepare_record_list z call_id jej pełnego oryginału i nazwami "
+                    "kolumn widocznymi w table_preview; nie musisz odtwarzać tabeli w kontekście. "
+                    "Jeśli to szeroki zbiór kandydatów, zawęź warunki kwerendy zamiast "
+                    "przedstawiać go jako wynik. Nowe fragmenty czytaj tylko przez next_offset."
+                )
+            else:
+                stalled_rounds = 0
         raise AssertionError("Nieosiągalny koniec pętli")

@@ -76,3 +76,14 @@ def test_mcp_call_timeout_becomes_safe_api_error():
     assert captured.value.code == "mcp_timeout"
     assert captured.value.status == 504
     assert "private-secret" not in str(captured.value)
+
+
+def test_sparql_limit_sets_k_without_mutating_original_arguments():
+    session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(
+        isError=False, structuredContent=None, content=[SimpleNamespace(type="text", text="item\nQ1\n")],
+    )))
+    client = MCPClient(session, Settings(model_api_key="test"))
+    original = {"sparql": "SELECT ?item WHERE {?item ?p ?o} LIMIT 200"}
+    asyncio.run(client.call_tool("execute_sparql", original))
+    assert session.call_tool.await_args.kwargs["arguments"] == {**original, "K": 200}
+    assert "K" not in original

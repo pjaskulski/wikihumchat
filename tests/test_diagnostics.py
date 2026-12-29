@@ -76,3 +76,25 @@ class ErrorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CloudDiagnosticTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_tool_messages_without_ids_are_supported_by_evaluation_hook(self):
+        import httpx
+        from config import Settings
+        from scripts.evaluate_chat import audited_model, MODEL_TRACE
+
+        trace = []
+        token = MODEL_TRACE.set(trace)
+        try:
+            async with audited_model(Settings(ollama_api_key="test-key", ollama_model="test-model")) as client:
+                request = httpx.Request("POST", "https://ollama.com/api/chat", json={"messages": [
+                    {"role": "assistant", "tool_calls": [{"function": {
+                        "name": "verify_result_set", "arguments": {},
+                    }}]},
+                    {"role": "tool", "tool_name": "verify_result_set", "content": '{"matched":true}'},
+                ]})
+                await client.http.event_hooks["response"][0](httpx.Response(200, request=request))
+            self.assertEqual(trace[0]["local_verifications"], [{"matched": True}])
+        finally:
+            MODEL_TRACE.reset(token)
