@@ -194,8 +194,8 @@ def test_cloud_diagnostics_record_provider_usage_and_only_lengths(tmp_path):
     assert record["response"]["thinking_length"] == len("private-reasoning")
 
 
-@pytest.mark.parametrize("in_scope", [True, False])
-def test_cloud_works_through_chat_service_and_checks_scope_before_mcp(in_scope):
+@pytest.mark.parametrize("in_scope,failover", [(True, False), (False, False), (True, True)])
+def test_cloud_works_through_chat_service_and_checks_scope_before_mcp(in_scope, failover):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -224,8 +224,19 @@ def test_cloud_works_through_chat_service_and_checks_scope_before_mcp(in_scope):
             return httpx.Response(200, json=document(None, calls=[{"function": {
                 "name": "search_items", "arguments": {"query": "Stanisław Bodniak"},
             }}]))
-        assert body["messages"][-1]["tool_name"] == "search_items"
         assert "Q1146" in body["messages"][-1]["content"]
+        if failover and len(requests) == 4:
+            assert request.url.path == "/v1/chat/completions"
+            call = body["messages"][-2]["tool_calls"][0]
+            assert call["id"] == body["messages"][-1]["tool_call_id"]
+            assert json.loads(call["function"]["arguments"]) == {"query": "Stanisław Bodniak"}
+            assert "tool_name" not in body["messages"][-1]
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "Stanisław Bodniak Q1146 — historyk.",
+            }}]})
+        assert body["messages"][-1]["tool_name"] == "search_items"
+        if failover:
+            return httpx.Response(503)
         return httpx.Response(200, json=document("Stanisław Bodniak Q1146 — historyk."))
 
     @asynccontextmanager
@@ -233,14 +244,14 @@ def test_cloud_works_through_chat_service_and_checks_scope_before_mcp(in_scope):
         connections.append("mcp")
         yield mcp
 
-    config = settings()
+    config = settings(model_api_key="gpu-key" if failover else "")
     service = ChatService(config, mcp_factory=mcp_factory,
                           model_factory=lambda s: ModelClient(s, transport=httpx.MockTransport(handler)))
     reply = asyncio.run(service.reply({"message": "Kim był Stanisław Bodniak?"}))
     if in_scope:
         assert reply["sources"][0]["id"] == "Q1146"
         assert connections == ["mcp"]
-        assert len(requests) == 3
+        assert len(requests) == (4 if failover else 3)
         mcp.call_tool.assert_awaited_once_with("search_items", {"query": "Stanisław Bodniak"})
     else:
         assert reply["answer"] == SCOPE_REFUSAL

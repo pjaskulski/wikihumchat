@@ -70,6 +70,12 @@ class Settings:
         return self.ollama_model if self.provider == "ollama" else self.model_name
 
     @property
+    def can_fallback(self):
+        """Tylko automatyczny wybór dopuszcza przekazanie kontekstu na serwer GPU."""
+        return (self.model_provider == "auto" and self.provider == "ollama"
+                and bool(self.model_api_key.strip()) and bool(self.model_name.strip()))
+
+    @property
     def ollama_think_value(self):
         if self.ollama_think in {"true", "false"}:
             return self.ollama_think == "true"

@@ -104,14 +104,15 @@ def audited_model(settings):
         local_ids = {
             call["id"] for message in payload["messages"]
             for call in message.get("tool_calls", [])
-            if call.get("function", {}).get("name") == "verify_result_set"
+            if call.get("id") and call.get("function", {}).get("name") == "verify_result_set"
         }
         trace.append({"http_status": response.status_code,
                       "tool_choice": payload.get("tool_choice"),
                       "prepared_table_ready": prepared_table_in_messages(payload["messages"]),
                       "local_verifications": [json.loads(message["content"])
-                          for message in payload["messages"]
-                          if message.get("tool_call_id") in local_ids]})
+                          for message in payload["messages"] if message["role"] == "tool"
+                          and (message.get("tool_call_id") in local_ids
+                               or message.get("tool_name") == "verify_result_set")]})
 
     client.http.event_hooks["response"].append(response_status)
     return client

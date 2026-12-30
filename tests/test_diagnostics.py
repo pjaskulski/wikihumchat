@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 from scripts.check_connections import conversation, describe_error
 
@@ -22,12 +22,10 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.config = {"mcp_timeout": 1}
 
     async def run_conversation(self, responses):
-        with patch("scripts.check_connections.complete", new_callable=AsyncMock) as model:
-            model.side_effect = responses
-            answer = await conversation(
-                None, self.config, self.session, self.tools, "Pytanie", [],
-            )
-            return answer, model
+        model = AsyncMock(side_effect=responses)
+        client = SimpleNamespace(complete=model, settings=SimpleNamespace(provider="ollama", active_model="test"))
+        answer = await conversation(client, self.config, self.session, self.tools, "Pytanie", [])
+        return answer, model
 
     async def test_multiple_calls_retain_ids_in_model_context(self):
         answer, model = await self.run_conversation([
@@ -37,7 +35,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(answer, "Znaleziono Q123.")
         self.assertEqual(self.session.call_tool.await_count, 2)
-        messages = model.await_args.args[2]
+        messages = model.await_args.args[0]
         self.assertEqual([item["tool_call_id"] for item in messages if item["role"] == "tool"],
                          ["call_1", "call_2"])
 

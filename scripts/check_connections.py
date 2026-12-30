@@ -1,7 +1,8 @@
-"""Ręczna diagnostyka Qwen i WikiHumMCP; wymaga dostępu do sieci."""
+"""Ręczna diagnostyka modelu i WikiHumMCP; wymaga dostępu do sieci."""
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -12,6 +13,7 @@ from time import monotonic
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 QUESTION = "Znajdź w WikiHum osoby o imieniu i nazwisku Jan Kostka. Podaj odnośniki do odnalezionych rekordów."
 SYSTEM = (
     "Odpowiadaj po polsku na podstawie danych WikiHum. W tej próbie musisz "
@@ -43,28 +45,6 @@ def tool_definitions(tools):
     }} for tool in tools]
 
 
-async def complete(client, config, messages, tools=None):
-    payload = {
-        "model": config["model"], "messages": messages,
-        "temperature": 0, "max_tokens": 1500, "stream": False,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
-    if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
-    async with asyncio.timeout(config["model_timeout"]):
-        response = await client.post(
-            config["base_url"] + "/chat/completions",
-            headers={"Authorization": "Bearer " + config["key"]},
-            json=payload,
-        )
-        response.raise_for_status()
-        choice = response.json()["choices"][0]
-    if choice.get("finish_reason") not in {"stop", "tool_calls"}:
-        raise ValueError("Niepełna odpowiedź modelu")
-    return choice["message"]
-
-
 async def conversation(client, config, session, tools, question, trace):
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": question}]
@@ -74,8 +54,9 @@ async def conversation(client, config, session, tools, question, trace):
     # Dziesięć rund narzędzi i jedno końcowe wywołanie modelu.
     for round_number in range(11):
         started = monotonic()
-        message = await complete(client, config, messages, definitions)
-        trace.append({"step": "model", "seconds": round(monotonic() - started, 3)})
+        message = await client.complete(messages, definitions, require_tools=not successful_calls)
+        trace.append({"step": "model", "provider": client.settings.provider,
+                      "model": client.settings.active_model, "seconds": round(monotonic() - started, 3)})
         calls = message.get("tool_calls") or []
         if not calls:
             if not successful_calls or not (message.get("content") or "").strip():
@@ -83,7 +64,7 @@ async def conversation(client, config, session, tools, question, trace):
             return message["content"]
         if round_number == 10 or len(calls) > 10:
             raise ValueError("Przekroczono limit wywołań narzędzi")
-        # Zachowaj identyfikatory oraz ewentualne pola dodatkowe modelu.
+        # Identyfikatory narzędzi są wspólne dla obu adapterów.
         messages.append(message)
         for call in calls:
             name = call["function"]["name"]
@@ -128,15 +109,21 @@ async def run(args, config):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
-    report = {"timestamp_utc": datetime.now(timezone.utc).isoformat(),
-              "model_name": config["model"], "trace": []}
-    async with httpx.AsyncClient(timeout=config["model_timeout"]) as model_client:
+    from config import Settings
+    from model_client import ModelClient
+
+    report = {"timestamp_utc": datetime.now(timezone.utc).isoformat(), "trace": []}
+    async with AsyncExitStack() as stack:
+        model_client = None
+
         async def model_probe():
-            if not config["key"]:
-                raise ValueError("Brak AI_TEST_KEY")
-            message = await complete(model_client, config, [
+            nonlocal model_client
+            settings = Settings.from_env()
+            report["initial_provider"] = settings.provider
+            model_client = await stack.enter_async_context(ModelClient(settings))
+            message = await model_client.complete([
                 {"role": "user", "content": "Odpowiedz jednym słowem: gotowy"}
-            ])
+            ], [], allow_tools=False)
             if not (message.get("content") or "").strip():
                 raise ValueError("Pusta odpowiedź modelu")
             return {"answer": message["content"]}
@@ -184,6 +171,10 @@ async def run(args, config):
             await measure(report, "mcp", mcp_probe)
         if args.mode == "all" and "integration" not in report:
             report["integration"] = {"status": "skipped", "reason": "Nieudany test usług"}
+        if model_client is not None:
+            report["provider"] = model_client.settings.provider
+            report["model_name"] = model_client.settings.active_model
+            report["diagnostic_id"] = model_client.diagnostic_id
     return report
 
 
@@ -196,15 +187,13 @@ def main():
     # Biblioteki mogą logować dane diagnostyczne; raport zapisujemy samodzielnie.
     logging.disable(logging.CRITICAL)
     try:
-        from dotenv import load_dotenv
-        load_dotenv(ROOT / ".env", override=False)
+        from dotenv import dotenv_values
+        from config import Settings
+        # Sam test MCP działa także bez konfiguracji modelu.
+        env = {**dotenv_values(ROOT / ".env", interpolate=False), **os.environ}
         config = {
-            "key": os.getenv("AI_TEST_KEY", ""),
-            "base_url": os.getenv("MODEL_BASE_URL", "https://ai-test.ihpan.edu.pl/v1").rstrip("/"),
-            "model": os.getenv("MODEL_NAME", "qwen3.8-flash-next-fp8"),
-            "mcp_url": os.getenv("MCP_URL", "https://wb-mcp.wmcloud.org/wikihum/mcp"),
-            "model_timeout": float(os.getenv("MODEL_TIMEOUT_SECONDS", "90")),
-            "mcp_timeout": float(os.getenv("MCP_TIMEOUT_SECONDS", "30")),
+            "mcp_url": env.get("MCP_URL", Settings.mcp_url).strip(),
+            "mcp_timeout": float(env.get("MCP_TIMEOUT_SECONDS", Settings.mcp_timeout_seconds)),
         }
         report = asyncio.run(run(args, config))
     except ImportError:
@@ -216,8 +205,10 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     # Dodatkowa redakcja sekretu także w ewentualnym tekście modelu.
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
-    if config["key"]:
-        rendered = rendered.replace(config["key"], "[REDACTED]")
+    for name in ("AI_TEST_KEY", "MODEL_API_KEY", "OLLAMA_API_KEY"):
+        key = (env.get(name) or "").strip()
+        if key:
+            rendered = rendered.replace(json.dumps(key, ensure_ascii=False)[1:-1], "[REDACTED]")
     args.output.write_text(rendered + "\n", encoding="utf-8")
     print(f"Raport: {args.output}")
     names = ["model", "mcp", "integration"] if args.mode == "all" else [args.mode]
